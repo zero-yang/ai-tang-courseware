@@ -1,4 +1,4 @@
-import { embedded, send, subscribe } from '@/embed/bridge'
+import { embedded, preparationPreview, send, subscribe } from '@/embed/bridge'
 import { onMounted, onUnmounted, ref, watch } from 'vue'
 import { throttle } from 'lodash'
 import { storeToRefs } from 'pinia'
@@ -168,8 +168,8 @@ export default () => {
     loopPlay.value = loop
   }
 
-  const throttleMassage = throttle(function(msg) {
-    message.success(msg)
+  const notifyBoundary = throttle(function(msg: string) {
+    if (!preparationPreview) message.success(msg)
   }, 1000, { leading: true, trailing: false })
 
   // 向上/向下播放
@@ -192,7 +192,7 @@ export default () => {
     }
     else {
       if (loopPlay.value) turnSlideToIndex(slides.value.length - 1)
-      else throttleMassage('已经是第一页了')
+      else notifyBoundary('已经是第一页了')
     }
     inAnimation.value = false
   }
@@ -210,7 +210,7 @@ export default () => {
     else {
       if (loopPlay.value) turnSlideToIndex(0)
       else {
-        throttleMassage('已经是最后一页了')
+        notifyBoundary('已经是最后一页了')
         closeAutoPlay()
       }
       inAnimation.value = false
@@ -259,6 +259,7 @@ export default () => {
 
   // 鼠标滚动翻页
   const mousewheelListener = throttle(function(e: WheelEvent) {
+    if (preparationPreview) return
     if (e.deltaY < 0) execPrev()
     else if (e.deltaY > 0) execNext()
   }, 500, { leading: true, trailing: false })
@@ -267,6 +268,7 @@ export default () => {
   const touchInfo = ref<{ x: number; y: number; } | null>(null)
 
   const touchStartListener = (e: TouchEvent) => {
+    if (preparationPreview) return
     touchInfo.value = {
       x: e.changedTouches[0].pageX,
       y: e.changedTouches[0].pageY,

@@ -92,6 +92,14 @@ test('bridge validates sources; credentials coalesce; media survives serialize a
   assert.equal(messages.filter(message => message.type === 'TOKEN_REQUEST').length, 1)
 
   const originalFetch = globalThis.fetch
+  const preview = new client.MediaSession('')
+  const blobs = { '3': new Blob(['课堂图片'], { type: 'image/png' }) }
+  const hydrated = await preview.hydrate({ slides: ['asset:3', 'asset:3'] }, blobs)
+  assert.equal(hydrated.slides[0], hydrated.slides[1])
+  assert.equal(await (await originalFetch(hydrated.slides[0])).text(), '课堂图片')
+  await assert.rejects(preview.hydrate({ slides: ['asset:4'] }, blobs), /素材/)
+  preview.dispose()
+  await assert.rejects(originalFetch(hydrated.slides[0]))
   const assets = new Map()
   let failedUpload = false
   let failedRead = true

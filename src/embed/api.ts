@@ -124,14 +124,15 @@ export class MediaSession {
       return await upload
     }) as CoursewareDocument
   }
-  async hydrate(document: CoursewareDocument): Promise<CoursewareDocument> {
+  async hydrate(document: CoursewareDocument, previewAssets?: Record<string, Blob>): Promise<CoursewareDocument> {
     return await this.map(document, async value => {
       if (!/^asset:[1-9][0-9]*$/.test(value)) return value
       let pending = this.loaded.get(value)
       if (!pending) {
         pending = (async () => {
-          const response = await api(this.lessonId, `/assets/${value.slice(6)}`)
-          const blob = await response.blob()
+          const id = value.slice(6)
+          const blob = previewAssets ? previewAssets[id] : await (await api(this.lessonId, `/assets/${id}`)).blob()
+          if (!(blob instanceof Blob)) throw new Error('课件素材缺失，请重新加载')
           if (this.disposed) throw new Error('课件已关闭')
           const url = URL.createObjectURL(blob)
           this.urls.add(url)

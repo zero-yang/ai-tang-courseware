@@ -1,7 +1,8 @@
 /** Versioned parent bridge. Credentials never leave memory or enter URLs. */
-export const embedded = new URLSearchParams(location.search).has('embed')
-export const readOnly = new URLSearchParams(location.search).get('embed') === 'play'
 const params = new URLSearchParams(location.search)
+export const embedded = params.has('embed')
+export const readOnly = params.get('embed') === 'play'
+export const preparationPreview = readOnly && params.get('preview') === 'preparation'
 const parentOrigin = params.get('parentOrigin') || ''
 const instanceId = params.get('instanceId') || ''
 const bootId = crypto.randomUUID()

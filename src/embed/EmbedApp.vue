@@ -231,7 +231,14 @@ async function initialize(payload: Record<string, unknown>) {
         || previewDocument.slides.length > 200 || !(previewDocument.width > 0) || !(previewDocument.height > 0)) {
         throw new Error('预览数据无效，请返回编辑器重试')
       }
-      slidesStore.setSlides(previewDocument.slides, previewDocument.theme)
+      let document = previewDocument
+      // 教师端随课件传入经过授权的素材，在播放器自身来源创建对象地址。
+      if (payload.previewAssets) {
+        media = new MediaSession('')
+        document = await media.hydrate(previewDocument, payload.previewAssets as Record<string, Blob>)
+        if (stopped) return
+      }
+      slidesStore.setSlides(document.slides, document.theme)
       slidesStore.setViewportSize(previewDocument.width)
       slidesStore.setViewportRatio(previewDocument.height / previewDocument.width)
     }
@@ -587,7 +594,7 @@ function beforeUnload(event: BeforeUnloadEvent) {
 }
 onMounted(() => {
   if (!bridgeAllowed) {
-    failure(new Error('当前页面只能由允许的管理端嵌入')); return
+    failure(new Error('当前页面只能由允许的应用嵌入')); return
   }
   send('INIT_REQUEST')
   helloTimer = window.setInterval(() => {

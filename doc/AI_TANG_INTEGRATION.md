@@ -17,8 +17,12 @@ API 由 AI Tang 后端提供，源代码见相邻 ai_tang 仓库的 courseware �
 `.env.<mode>` 配置 API 和父页面白名单，`.env.<mode>.local` 或部署变量覆盖默认值。
 测试域名 `courseware.test.rgznst.com`，生产域名 `courseware.rgznst.com`。
 EdgeOne 测试环境使用 `AI_TANG_BUILD_MODE=test`。排查父页面被拒绝时，核对课件控制台的构建模式和部署时生效的
-`VITE_PARENT_ORIGINS`，其测试环境值应为 `https://admin.test.rgznst.com`。构建输出 `_headers`，托管平台需应用
+`VITE_PARENT_ORIGINS`，其测试环境值应为 `https://admin.test.rgznst.com,https://app.test.rgznst.com`。构建输出 `_headers`，托管平台需应用
 其中对应环境的 CSP `frame-ancestors` 或配置等价响应头规则。
+
+备课中心通过 `embed=play&preview=preparation` 关闭滚轮和上下滑动翻页及首尾页提示，保留键盘和 `PLAY` 指令。其他嵌入场景的交互保持不变。
+
+教师端使用只读模式的 `INIT.previewDocument` 和 `INIT.previewAssets`，由父页面按实际课次下载授权素材，子页面创建 Blob 地址并在销毁时释放。
 
 嵌入模式不会调用 PPTist 上游 AI/图片服务。本地独立演示模式如需这些功能，必须显式配置
 `VITE_PPTIST_SERVICE_URL`；默认不配置外部服务。
