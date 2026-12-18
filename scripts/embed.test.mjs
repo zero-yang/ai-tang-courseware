@@ -443,6 +443,8 @@ test('申请被拒、授权无效、PUT 或确认失败都不重放上传，不�
     ...[
       { url: grant.url.replace('https:', 'http:') }, { url: signed('pending/other') },
       { url: grant.url.replace('myqcloud.com', 'myqcloud.com.evil.test') },
+      { url: grant.url.replace('q-signature=test', 'other=test') },
+      { url: grant.url.replace('q-signature=test', 'q-signature=') },
       { upload_id: 'invalid', url: signed('pending/invalid') },
       { headers: { ...grant.headers, Authorization: 'forbidden' } },
       { headers: { ...grant.headers, 'x-cos-forbid-overwrite': 'false' } },
@@ -508,6 +510,7 @@ test('导入签名被拒、不完整或非法都不得读取素材或降级', as
     Response.json({ ...legacyRoute, details: [...legacyRoute.details, ...legacyRoute.details] }, { status: 422 }),
     Response.json({ ...legacyRoute, details: [{ loc: ['query', 'asset_id'], type: 'int_parsing' }] }, { status: 422 }),
     Response.json({ asset_urls: { 1: signed(1) } }),
+    Response.json({ asset_urls: { 1: signed(1), 2: cos + '2?other=test' } }),
     Response.json({ asset_urls: { 1: signed(1), 2: signed('pending/' + uploadId) } }),
     Response.json({ asset_urls: { 1: signed(1), 2: 'https://untrusted.test/uploads/2?q-signature=test' } }),
   ]) {
@@ -695,4 +698,33 @@ test('关闭会话同时取消下载中和排队的素材，不再发起直连�
   session.dispose()
   await Promise.all([active, queued].map(pending => assert.rejects(pending, { name: 'AbortError' })))
   assert.deepEqual(calls, [1, 2, 3, 4].map(signed))
+})
+
+test('导入含 charset 的 SVG 后以基础 MIME 申请和直传，保留原始字节', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  const original = globalThis.fetch
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>教室</text></svg>'
+  const source = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg)
+  const bytes = new TextEncoder().encode(svg)
+  const headers = { ...grant.headers, 'Content-Type': 'image/svg+xml' }
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    if (url === source) return original(url)
+    calls.push(url)
+    if (url === base + '/uploads') {
+      assert.deepEqual(JSON.parse(init.body), { mime_type: 'image/svg+xml', byte_size: bytes.length })
+      return Response.json({ ...grant, headers })
+    }
+    if (url === grant.url) {
+      assert.deepEqual(init.headers, headers)
+      assert.deepEqual(new Uint8Array(await init.body.arrayBuffer()), bytes)
+      return new Response()
+    }
+    return Response.json({ id: '99', reference: 'asset:99' })
+  }
+  const doc = await session.hydrateImport({ slides: [source] })
+  assert.deepEqual(await session.persist(doc), { slides: ['asset:99'] })
+  assert.deepEqual(calls, [base + '/uploads', grant.url, complete])
 })

@@ -84,21 +84,22 @@ export class CoursewareFiles {
   }
 
   private async uploadAsset(blob: Blob): Promise<{ reference: string }> {
+    const mime = blob.type.split(';', 1)[0].trim()
     let grant: UploadGrant
     try {
       grant = await this.json('/assets/uploads', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ mime_type: blob.type, byte_size: blob.size }),
+        body: JSON.stringify({ mime_type: mime, byte_size: blob.size }),
       })
     }
     catch (error) {
       if (!(error instanceof CoursewareApiError && error.status === 405)) throw error
-      return this.json('/assets', { method: 'POST', body: blob, headers: { 'Content-Type': blob.type } })
+      return this.json('/assets', { method: 'POST', body: blob, headers: { 'Content-Type': mime } })
     }
     if (!grant || typeof grant.upload_id !== 'string' || !uuid.test(grant.upload_id)
       || cosPath(grant.url) !== '/uploads/pending/' + grant.upload_id
       || !grant.headers || Object.keys(grant.headers).length !== 2
-      || grant.headers['Content-Type'] !== blob.type || grant.headers['x-cos-forbid-overwrite'] !== 'true') {
+      || grant.headers['Content-Type'] !== mime || grant.headers['x-cos-forbid-overwrite'] !== 'true') {
       throw new Error('素材上传授权无效')
     }
 
