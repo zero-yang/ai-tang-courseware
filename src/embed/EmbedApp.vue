@@ -342,7 +342,7 @@ async function importDocument(event: Event) {
 
     error.value = ''
     importTip.value = '正在导入课件素材…'
-    const document = await media.hydrate(imported).catch(cause => {
+    const document = await media.hydrateImport(imported).catch(cause => {
       if (cause instanceof CoursewareApiError && cause.status === 403) {
         throw new Error('没有权限在当前单课读取课件素材')
       }

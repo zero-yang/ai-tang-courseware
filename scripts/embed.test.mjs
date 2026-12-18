@@ -113,6 +113,11 @@ test('bridge validates sources; credentials coalesce; media survives serialize a
     else assert.equal(init.headers.Authorization, 'Bearer test-only-token')
     assert.match(String(url), /^http:\/\/api\.test\/api\/v1\/lessons\/[12]\/courseware\/assets/)
     assert.equal(init.credentials, 'omit')
+    if (url.endsWith('/assets/uploads')) return new Response(null, { status: 405 })
+    if (url.includes('/assets/download-urls?')) {
+      assert.equal(targetLesson, true)
+      return Response.json(legacyRoute, { status: 422 })
+    }
     if (init.method === 'POST') {
       if (failedUpload) return Response.json({ message: 'storage unavailable' }, { status: 503 })
       const id = String(assets.size + 1)
@@ -147,7 +152,7 @@ test('bridge validates sources; credentials coalesce; media survives serialize a
     issuedToken = 'lesson-two-token'
     const otherClient = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}#lesson-two`)
     const targetMedia = new otherClient.MediaSession('2')
-    const imported = await targetMedia.hydrate(persisted)
+    const imported = await targetMedia.hydrateImport(persisted)
     assert.match(imported.slides[0].elements[0].src, /^blob:/)
     assert.deepEqual(await targetMedia.persist(imported), persisted)
     assert.equal(assets.size, 2)
@@ -286,7 +291,13 @@ test('saved-state comparison ignores measured sizes and detects authored changes
   }
 })
 
-test('直连素材按引用去重，最多四路并发，保存时还原引用并隔离登录凭据', async t => {
+const legacyRoute = { code: 'validation_error', details: [{ loc: ['path', 'asset_id'], type: 'int_parsing' }] }
+const base = 'https://api.test/api/v1/lessons/1/courseware/assets'
+const cos = 'https://test-1234567890.cos.ap-guangzhou.myqcloud.com/uploads/'
+const signed = id => cos + id + '?q-signature=test'
+const image = id => new Response(new Blob([id], { type: 'image/png' }))
+
+async function setupMedia(t) {
   const built = await build({
     entryPoints: ['src/embed/api.ts'], bundle: true, write: false, platform: 'node', format: 'esm',
     define: { 'import.meta.env': JSON.stringify({ VITE_API_BASE_URL: 'https://api.test/api/v1' }) },
@@ -309,14 +320,18 @@ test('直连素材按引用去重，最多四路并发，保存时还原引用�
     globalThis.fetch = originalFetch
     globalThis.window = originalWindow
   })
+  return MediaSession
+}
+
+test('直连素材按引用去重，最多四路并发，保存时还原引用并隔离登录凭据', async t => {
+  const MediaSession = await setupMedia(t)
+  const originalFetch = globalThis.fetch
   const refs = Array.from({ length: 33 }, (_, i) => `asset:${i + 1}`)
   const doc = { theme: { background: refs[0] }, slides: [{ elements: refs.map(src => ({ src })) }] }
-  const urls = Object.fromEntries(refs.map((ref, i) => [String(i + 1),
-    `https://test-1234567890.cos.ap-guangzhou.myqcloud.com/uploads/${i + 1}?q-signature=test`]))
+  const urls = Object.fromEntries(refs.map((ref, i) => [String(i + 1), signed(i + 1)]))
   let active = 0
   let peak = 0
   const seen = []
-  const image = id => new Response(new Blob([id], { type: 'image/png' }))
   globalThis.fetch = async (url, options) => {
     seen.push({ url, options })
     peak = Math.max(peak, ++active)
@@ -354,13 +369,12 @@ test('直连素材按引用去重，最多四路并发，保存时还原引用�
     }
     directCalls.push(url)
     if (url === urls[1]) return Promise.reject(new Error(url))
-    if (url === urls[2]) return Promise.resolve(new Response(null, { status: 403 }))
-    return Promise.resolve(new Response('无效素材', { headers: { 'Content-Type': 'text/html' } }))
+    return Promise.resolve(new Response(null, { status: 503 }))
   }
-  const small = { slides: refs.slice(0, 4) }
-  const loaded = await fallback.hydrate(small, undefined, { ...urls, 4: 'https://untrusted.test/uploads/4?q-signature=test' })
-  assert.deepEqual(directCalls.sort(), [urls[1], urls[2], urls[3]])
-  assert.deepEqual(apiCalls.sort(), [1, 2, 3, 4].map(id =>
+  const small = { slides: refs.slice(0, 3) }
+  const loaded = await fallback.hydrate(small, undefined, { 1: urls[1], 2: urls[2] })
+  assert.deepEqual(directCalls.sort(), [urls[1], urls[2]])
+  assert.deepEqual(apiCalls.sort(), [1, 2, 3].map(id =>
     [`https://api.test/api/v1/lessons/1/courseware/assets/${id}`, 'Bearer test-token']))
   assert.deepEqual(await fallback.persist(loaded), small)
   fallback.dispose()
@@ -376,4 +390,193 @@ test('直连素材按引用去重，最多四路并发，保存时还原引用�
   await assert.rejects(pending, { name: 'AbortError' })
   assert.equal(signals.length, 4)
   assert.ok(signals.every(s => s.aborted))
+})
+
+const uploadId = '7d77dc9d-9a2d-44e3-9674-70ed6a1f95c4'
+const grant = {
+  upload_id: uploadId, url: signed('pending/' + uploadId),
+  headers: { 'Content-Type': 'image/png', 'x-cos-forbid-overwrite': 'true' },
+}
+const data = 'data:image/png;base64,AQID'
+const complete = base + '/uploads/' + uploadId + '/complete'
+
+test('相同媒体只申请一次，凭证仅随业务请求发送，确认后保存原引用', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  const original = globalThis.fetch
+  const calls = []
+  globalThis.fetch = (url, init) => {
+    if (url === data) return original(url)
+    calls.push({ url, init })
+    if (url === base + '/uploads') return Promise.resolve(Response.json(grant))
+    if (url === grant.url) return Promise.resolve(new Response())
+    return Promise.resolve(Response.json({ id: '91', reference: 'asset:91' }))
+  }
+  const draft = { slides: [data, data] }
+  const saved = { slides: ['asset:91', 'asset:91'] }
+  assert.deepEqual(await session.persist(draft), saved)
+  assert.deepEqual(await session.persist(draft), saved)
+  assert.deepEqual(calls.map(({ url, init }) => [url, init.method]), [
+    [base + '/uploads', 'POST'], [grant.url, 'PUT'], [complete, 'POST'],
+  ])
+  const [apply, put, confirm] = calls.map(call => call.init)
+  assert.deepEqual(JSON.parse(apply.body), { mime_type: 'image/png', byte_size: 3 })
+  assert.equal(apply.headers['Content-Type'], 'application/json')
+  assert.equal(apply.headers.Authorization, 'Bearer test-token')
+  assert.equal(confirm.headers.Authorization, 'Bearer test-token')
+  assert.equal(confirm.body, undefined)
+  assert.equal(put.credentials, 'omit')
+  assert.equal(put.redirect, 'error')
+  assert.equal(put.referrerPolicy, 'no-referrer')
+  assert.equal(put.cache, 'no-store')
+  assert.deepEqual(put.headers, grant.headers)
+  assert.ok(put.body instanceof Blob)
+  assert.deepEqual([...new Uint8Array(await put.body.arrayBuffer())], [1, 2, 3])
+})
+
+test('申请被拒、授权无效、PUT 或确认失败都不重放上传，不泄露签名', async t => {
+  const MediaSession = await setupMedia(t)
+  const original = globalThis.fetch
+  for (const [step, failure] of [
+    ...[403, 404, 422, 503].map(status => [1, new Response(null, { status })]),
+    ...[
+      { url: grant.url.replace('https:', 'http:') }, { url: signed('pending/other') },
+      { url: grant.url.replace('myqcloud.com', 'myqcloud.com.evil.test') },
+      { upload_id: 'invalid', url: signed('pending/invalid') },
+      { headers: { ...grant.headers, Authorization: 'forbidden' } },
+      { headers: { ...grant.headers, 'x-cos-forbid-overwrite': 'false' } },
+      { headers: { ...grant.headers, 'Content-Type': 'video/mp4' } },
+    ].map(patch => [1, Response.json({ ...grant, ...patch })]),
+    [2, new Error(grant.url)], [2, new Response(null, { status: 503 })],
+    [3, new Error('connection lost')], [3, new Response(null, { status: 405 })],
+  ]) {
+    const calls = []
+    globalThis.fetch = url => {
+      if (url === data) return original(url)
+      calls.push(url)
+      if (calls.length === step) {
+        if (failure instanceof Error) return Promise.reject(failure)
+        return Promise.resolve(failure)
+      }
+      return Promise.resolve(calls.length === 1 ? Response.json(grant) : new Response())
+    }
+    const session = new MediaSession('1')
+    await assert.rejects(session.persist({ slides: [data] }), error => !error.message.includes('q-signature'))
+    assert.deepEqual(calls, [base + '/uploads', grant.url, complete].slice(0, step))
+    session.dispose()
+  }
+})
+
+test('JSON 导入按 50 个不同 ID 批签，最多四路直连，保留跨课引用', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  const ids = Array.from({ length: 51 }, (_, i) => String(i + 1))
+  const doc = { slides: [...ids, '1'].map(id => 'asset:' + id) }
+  const batches = []
+  const downloads = []
+  let active = 0
+  let peak = 0
+  globalThis.fetch = async (url, init) => {
+    if (url.startsWith(base)) {
+      batches.push([url, init.method ?? 'GET', init.headers.Authorization])
+      const batch = new URL(url).searchParams.getAll('ids')
+      return Response.json({ asset_urls: Object.fromEntries(batch.map(id => [id, signed(id)])) })
+    }
+    downloads.push(url)
+    peak = Math.max(peak, ++active)
+    await new Promise(resolve => setImmediate(resolve))
+    active--
+    return image('素材')
+  }
+  const loaded = await session.hydrateImport(doc)
+  assert.deepEqual(batches, [ids.slice(0, 50), ['51']].map(batch => [
+    base + '/download-urls?purpose=import&ids=' + batch.join('&ids='), 'GET', 'Bearer test-token',
+  ]))
+  assert.equal(peak, 4)
+  assert.deepEqual(downloads.sort(), ids.map(signed).sort())
+  assert.equal(loaded.slides[0], loaded.slides.at(-1))
+  assert.deepEqual(await session.persist(loaded), doc)
+})
+
+test('导入签名被拒、不完整或非法都不得读取素材或降级', async t => {
+  const MediaSession = await setupMedia(t)
+  for (const response of [
+    ...[403, 404, 405, 422, 503].map(status => new Response(null, { status })),
+    Response.json({ ...legacyRoute, code: 'access_denied' }, { status: 422 }),
+    Response.json({ ...legacyRoute, details: [...legacyRoute.details, ...legacyRoute.details] }, { status: 422 }),
+    Response.json({ ...legacyRoute, details: [{ loc: ['query', 'asset_id'], type: 'int_parsing' }] }, { status: 422 }),
+    Response.json({ asset_urls: { 1: signed(1) } }),
+    Response.json({ asset_urls: { 1: signed(1), 2: signed('pending/' + uploadId) } }),
+    Response.json({ asset_urls: { 1: signed(1), 2: 'https://untrusted.test/uploads/2?q-signature=test' } }),
+  ]) {
+    const session = new MediaSession('1')
+    const calls = []
+    globalThis.fetch = url => {
+      calls.push(url)
+      return Promise.resolve(response)
+    }
+    await assert.rejects(session.hydrateImport({ slides: ['asset:1', 'asset:2'] }))
+    assert.deepEqual(calls, [base + '/download-urls?purpose=import&ids=1&ids=2'])
+    session.dispose()
+  }
+})
+
+test('已保存课件和导入均不回退 COS 明确拒绝的素材', async t => {
+  const MediaSession = await setupMedia(t)
+  for (const status of [403, 422]) {
+    for (const importing of [false, true]) {
+      const session = new MediaSession('1')
+      const calls = []
+      const doc = { slides: ['asset:1'] }
+      const urls = { 1: signed(1) }
+      globalThis.fetch = url => {
+        calls.push(url)
+        if (url.startsWith(base + '/download-urls?')) return Promise.resolve(Response.json({ asset_urls: urls }))
+        if (url === signed(1)) return Promise.resolve(new Response(null, { status }))
+        return Promise.resolve(image('旧接口'))
+      }
+      await assert.rejects(importing ? session.hydrateImport(doc) : session.hydrate(doc, undefined, urls), { status })
+      assert.deepEqual(calls, importing ? [base + '/download-urls?purpose=import&ids=1', signed(1)] : [signed(1)])
+      session.dispose()
+    }
+  }
+})
+
+test('关闭会话取消导入批签或正在进行的 PUT，均不再发起后续请求', async t => {
+  const MediaSession = await setupMedia(t)
+  const original = globalThis.fetch
+  for (const importing of [true, false]) {
+    const session = new MediaSession('1')
+    const calls = []
+    globalThis.fetch = (url, { signal }) => {
+      if (url === data) return original(url)
+      calls.push(url)
+      if (url === base + '/uploads') return Promise.resolve(Response.json(grant))
+      return new Promise((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason))
+        session.dispose()
+      })
+    }
+    const pending = importing ? session.hydrateImport({ slides: ['asset:1'] }) : session.persist({ slides: [data] })
+    await assert.rejects(pending, { name: 'AbortError' })
+    assert.deepEqual(calls, importing ? [base + '/download-urls?purpose=import&ids=1'] : [base + '/uploads', grant.url])
+  }
+})
+
+test('已保存课件拒绝非法签名和无效媒体，不发送到未知域名或降级', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  const calls = []
+  globalThis.fetch = url => {
+    calls.push(url)
+    return Promise.resolve(new Response('无效素材', { headers: { 'Content-Type': 'text/html' } }))
+  }
+  const doc = { slides: ['asset:1'] }
+  await assert.rejects(session.hydrate(doc, undefined, { 1: 'https://untrusted.test/uploads/1?q-signature=test' }))
+  assert.deepEqual(calls, [])
+  await assert.rejects(session.hydrate(doc, undefined, { 1: signed(1) }))
+  assert.deepEqual(calls, [signed(1)])
 })

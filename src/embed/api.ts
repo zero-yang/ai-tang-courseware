@@ -1,5 +1,8 @@
 import { send, subscribe } from './bridge'
+import { CoursewareApiError, CoursewareFiles } from './files'
 import type { Slide, SlideTheme } from '@/types/slides'
+
+export { CoursewareApiError }
 
 export interface CoursewareDocument {
   format_version: 1
@@ -19,11 +22,6 @@ export interface SavedCourseware {
   document: CoursewareDocument
 }
 
-export class CoursewareApiError extends Error {
-  constructor(message: string, readonly status: number, readonly unavailableAssets: string[] = []) {
-    super(message)
-  }
-}
 const apiBase = import.meta.env.VITE_API_BASE_URL.replace(/\/$/, '')
 let credentials: { token: string; expiresAt: number } | undefined
 let pendingToken: Promise<string> | undefined
@@ -53,6 +51,7 @@ export function getToken(): Promise<string> {
 }
 export async function api(lessonId: string, path = '', init: RequestInit = {}): Promise<Response> {
   const token = await getToken()
+  init.signal?.throwIfAborted()
   const response = await fetch(`${apiBase}/lessons/${encodeURIComponent(lessonId)}/courseware${path}`, {
     ...init, credentials: 'omit', signal: init.signal || AbortSignal.timeout(120000),
     headers: { ...init.headers, Authorization: `Bearer ${token}` },
@@ -63,30 +62,19 @@ export async function api(lessonId: string, path = '', init: RequestInit = {}): 
     const unavailable = Array.isArray(error.details) ? error.details
       .filter((issue: { type?: string; loc?: unknown[] }) => issue?.type === 'asset_unavailable' && issue.loc?.[0] === 'assets')
       .map((issue: { loc: string[] }) => 'asset:' + issue.loc[1]) : []
-    throw new CoursewareApiError(error.message || `请求失败（${response.status}）`, response.status, unavailable)
+    throw new CoursewareApiError(error.message || `请求失败（${response.status}）`, response.status, unavailable,
+      error.code, Array.isArray(error.details) ? error.details : [])
   }
   return response
 }
 
 const downloadConcurrency = 4
-const maxMediaBytes = 50 * 1024 * 1024
+const importBatchSize = 50
 
 function collectAssets(value: unknown, refs: Set<string>) {
   if (typeof value === 'string' && /^asset:[1-9][0-9]*$/.test(value)) refs.add(value)
   else if (value && typeof value === 'object') {
     for (const child of Object.values(value)) collectAssets(child, refs)
-  }
-}
-
-function isCosDownload(value: string) {
-  try {
-    const url = new URL(value)
-    return url.protocol === 'https:' && !url.username && !url.password && !url.port
-      && /^[a-z0-9-]+-\d+\.cos\.[a-z0-9-]+\.myqcloud\.com$/.test(url.hostname)
-      && url.pathname.startsWith('/uploads/') && url.searchParams.has('q-signature')
-  }
-  catch {
-    return false
   }
 }
 
@@ -96,7 +84,10 @@ export class MediaSession {
   private loaded = new Map<string, Promise<string>>()
   private urls = new Set<string>()
   private lifetime = new AbortController()
-  constructor(private lessonId: string) {}
+  private files: CoursewareFiles
+  constructor(lessonId: string) {
+    this.files = new CoursewareFiles((path, init) => api(lessonId, path, init), this.lifetime.signal)
+  }
   private async map(value: unknown, transform: (value: string) => string | Promise<string>): Promise<unknown> {
     if (typeof value === 'string') return transform(value)
     if (Array.isArray(value)) {
@@ -125,6 +116,7 @@ export class MediaSession {
     return recoverable.size === missing.size
   }
   async persist(document: CoursewareDocument): Promise<CoursewareDocument> {
+    this.lifetime.signal.throwIfAborted()
     return await this.map(document, async value => {
       if (this.stableReferences.has(value)) return this.stableReferences.get(value)!
       if (!value.startsWith('blob:') && !value.startsWith('data:')) return value
@@ -132,14 +124,14 @@ export class MediaSession {
       if (!upload) {
         upload = (async () => {
           if (value.startsWith('blob:')) this.urls.add(value)
-          const blob = await fetch(value).then(response => response.blob()).catch(() => {
+          const blob = await fetch(value, { signal: this.lifetime.signal }).then(response => response.blob()).catch(() => {
+            this.lifetime.signal.throwIfAborted()
             throw new Error('本地素材已失效，请重新选择素材后保存')
           })
-          if (blob.size > maxMediaBytes) throw new Error('单个媒体不能超过 50 MB')
-          if (!/^(image|audio|video)\//.test(blob.type)) throw new Error('无法识别媒体类型，请重新上传支持的图片、音频或视频')
-          const result = await (await api(this.lessonId, '/assets', { method: 'POST', body: blob, headers: { 'Content-Type': blob.type } })).json()
-          this.stableReferences.set(value, result.reference)
-          return result.reference as string
+          const reference = await this.files.upload(blob)
+          this.lifetime.signal.throwIfAborted()
+          this.stableReferences.set(value, reference)
+          return reference
         })()
         this.uploads.set(value, upload)
         upload.catch(() => this.uploads.delete(value))
@@ -147,46 +139,9 @@ export class MediaSession {
       return await upload
     }) as CoursewareDocument
   }
-  private async withTimeout<T>(request: (signal: AbortSignal) => Promise<T>) {
-    const controller = new AbortController()
-    const abort = () => controller.abort()
-    this.lifetime.signal.throwIfAborted()
-    this.lifetime.signal.addEventListener('abort', abort)
-    const timer = setTimeout(abort, 120000)
-    try {
-      return await request(controller.signal)
-    }
-    finally {
-      clearTimeout(timer)
-      this.lifetime.signal.removeEventListener('abort', abort)
-    }
-  }
-  private async download(id: string, signedUrl?: string): Promise<Blob> {
-    if (signedUrl && isCosDownload(signedUrl)) {
-      try {
-        // 签名只交给 COS，禁止携带登录凭据、跟随重定向或将地址写入文档。
-        const result = await this.withTimeout(async signal => {
-          const response = await fetch(signedUrl, {
-            credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer', cache: 'no-store', signal,
-          })
-          if (response.status !== 200 || Number(response.headers.get('content-length')) > maxMediaBytes) {
-            await response.body?.cancel()
-            return
-          }
-          const blob = await response.blob()
-          if (blob.size && blob.size <= maxMediaBytes && /^(image|audio|video)\//.test(blob.type)) return blob
-        })
-        if (result) return result
-      }
-      catch {
-        // 跨域失败或签名失效时，仅回退一次。错误中可能包含临时签名，不向外传递。
-      }
-    }
-    return this.withTimeout(async signal => (await api(this.lessonId, `/assets/${id}`, { signal })).blob())
-  }
   private async loadAsset(ref: string, previewAssets?: Record<string, Blob>, signedUrl?: string) {
     const id = ref.slice(6)
-    const blob = previewAssets ? previewAssets[id] : await this.download(id, signedUrl)
+    const blob = previewAssets ? previewAssets[id] : await this.files.download(id, signedUrl)
     if (!(blob instanceof Blob)) throw new Error('课件素材缺失，请重新加载')
     this.lifetime.signal.throwIfAborted()
     const url = URL.createObjectURL(blob)
@@ -197,6 +152,25 @@ export class MediaSession {
   async hydrate(document: CoursewareDocument, previewAssets?: Record<string, Blob>, assetUrls?: Record<string, string>): Promise<CoursewareDocument> {
     const refs = new Set<string>()
     collectAssets(document, refs)
+    await this.loadBatch([...refs], previewAssets, assetUrls)
+    this.lifetime.signal.throwIfAborted()
+    return await this.map(document, value => this.loaded.get(value) ?? value) as CoursewareDocument
+  }
+  async hydrateImport(document: CoursewareDocument): Promise<CoursewareDocument> {
+    const refs = new Set<string>()
+    collectAssets(document, refs)
+    const pending = [...refs]
+    let legacy = false
+    while (pending.length) {
+      const batch = pending.splice(0, importBatchSize)
+      const urls: Record<string, string> | undefined = legacy ? undefined : await this.files.importUrls(batch.map(ref => ref.slice(6)))
+      legacy = !urls
+      await this.loadBatch(batch, undefined, urls)
+    }
+    this.lifetime.signal.throwIfAborted()
+    return await this.map(document, value => this.loaded.get(value) ?? value) as CoursewareDocument
+  }
+  private async loadBatch(refs: string[], previewAssets?: Record<string, Blob>, assetUrls?: Record<string, string>) {
     const queue = refs.values()
     let failed = false
     const worker = async () => {
@@ -220,9 +194,7 @@ export class MediaSession {
         }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(downloadConcurrency, refs.size) }, worker))
-    this.lifetime.signal.throwIfAborted()
-    return await this.map(document, value => this.loaded.get(value) ?? value) as CoursewareDocument
+    await Promise.all(Array.from({ length: Math.min(downloadConcurrency, refs.length) }, worker))
   }
   dispose() {
     this.lifetime.abort()
@@ -230,5 +202,6 @@ export class MediaSession {
     this.urls.clear()
     this.stableReferences.clear()
     this.loaded.clear()
+    this.uploads.clear()
   }
 }
