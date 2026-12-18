@@ -245,12 +245,12 @@ async function initialize(payload: Record<string, unknown>) {
     else if (coursewareId && media) {
       await getToken()
       const versionPath = typeof payload.versionNo === 'number' ? `/versions/${payload.versionNo}` : ''
-      const result: SavedCourseware = await (await api(lessonId, `/${coursewareId}${versionPath}`)).json()
+      const result: SavedCourseware = await (await api(lessonId, `/${coursewareId}${versionPath}?direct_assets=true`)).json()
       if (!readOnly && result.version_no !== result.current_version_no && result.version_count >= 3) {
         send('VERSIONS_CHANGED')
         throw new Error('已保留 3 个版本，请先返回并删除一个其他旧版本')
       }
-      const document = await media.hydrate(result.document)
+      const document = await media.hydrate(result.document, undefined, result.asset_urls)
       if (stopped) return
       slidesStore.setSlides(document.slides, document.theme)
       slidesStore.setViewportSize(document.width)

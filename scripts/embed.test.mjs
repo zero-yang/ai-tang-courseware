@@ -285,3 +285,95 @@ test('saved-state comparison ignores measured sizes and detects authored changes
     element[property] = previous
   }
 })
+
+test('直连素材按引用去重，最多四路并发，保存时还原引用并隔离登录凭据', async t => {
+  const built = await build({
+    entryPoints: ['src/embed/api.ts'], bundle: true, write: false, platform: 'node', format: 'esm',
+    define: { 'import.meta.env': JSON.stringify({ VITE_API_BASE_URL: 'https://api.test/api/v1' }) },
+    plugins: [{ name: 'test-token', setup(builder) {
+      builder.onResolve({ filter: /^\.\/bridge$/ }, () => ({ path: 'bridge', namespace: 'token' }))
+      builder.onLoad({ filter: /.*/, namespace: 'token' }, () => ({ contents: `
+        let receive
+        export function subscribe(fn) { receive = fn; return () => {} }
+        export function send(type, data, requestId) {
+          receive({ requestId, type: 'TOKEN', payload: { token: 'test-token', expires_in: 300 } })
+        }
+      ` }))
+    } }],
+  })
+  const { MediaSession } = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text).toString('base64')}`)
+  const originalFetch = globalThis.fetch
+  const originalWindow = globalThis.window
+  globalThis.window = { setTimeout }
+  t.after(() => {
+    globalThis.fetch = originalFetch
+    globalThis.window = originalWindow
+  })
+  const refs = Array.from({ length: 33 }, (_, i) => `asset:${i + 1}`)
+  const doc = { theme: { background: refs[0] }, slides: [{ elements: refs.map(src => ({ src })) }] }
+  const urls = Object.fromEntries(refs.map((ref, i) => [String(i + 1),
+    `https://test-1234567890.cos.ap-guangzhou.myqcloud.com/uploads/${i + 1}?q-signature=test`]))
+  let active = 0
+  let peak = 0
+  const seen = []
+  const image = id => new Response(new Blob([id], { type: 'image/png' }))
+  globalThis.fetch = async (url, options) => {
+    seen.push({ url, options })
+    peak = Math.max(peak, ++active)
+    await new Promise(resolve => setImmediate(resolve))
+    active--
+    return image(new URL(url).pathname.split('/').pop())
+  }
+  const session = new MediaSession('1')
+  const result = await session.hydrate(doc, undefined, urls)
+  assert.equal(peak, 4)
+  assert.equal(seen.length, 33)
+  for (const { url, options } of seen) {
+    assert.ok(Object.values(urls).includes(url))
+    assert.equal(options.credentials, 'omit')
+    assert.equal(options.headers, undefined)
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.referrerPolicy, 'no-referrer')
+    assert.equal(options.cache, 'no-store')
+  }
+  assert.equal(result.theme.background, result.slides[0].elements[0].src)
+  assert.equal(await (await originalFetch(result.slides[0].elements[32].src)).text(), '33')
+  assert.doesNotMatch(JSON.stringify(result), /q-signature/)
+  assert.deepEqual(await session.persist(result), doc)
+  await session.hydrate(doc, undefined, urls)
+  assert.equal(seen.length, 33)
+  session.dispose()
+
+  const fallback = new MediaSession('1')
+  const apiCalls = []
+  const directCalls = []
+  globalThis.fetch = (url, options) => {
+    if (url.startsWith('https://api.test/')) {
+      apiCalls.push([url, options.headers.Authorization])
+      return Promise.resolve(image('备用'))
+    }
+    directCalls.push(url)
+    if (url === urls[1]) return Promise.reject(new Error(url))
+    if (url === urls[2]) return Promise.resolve(new Response(null, { status: 403 }))
+    return Promise.resolve(new Response('无效素材', { headers: { 'Content-Type': 'text/html' } }))
+  }
+  const small = { slides: refs.slice(0, 4) }
+  const loaded = await fallback.hydrate(small, undefined, { ...urls, 4: 'https://untrusted.test/uploads/4?q-signature=test' })
+  assert.deepEqual(directCalls.sort(), [urls[1], urls[2], urls[3]])
+  assert.deepEqual(apiCalls.sort(), [1, 2, 3, 4].map(id =>
+    [`https://api.test/api/v1/lessons/1/courseware/assets/${id}`, 'Bearer test-token']))
+  assert.deepEqual(await fallback.persist(loaded), small)
+  fallback.dispose()
+
+  const closing = new MediaSession('1')
+  const signals = []
+  globalThis.fetch = (url, { signal }) => new Promise((resolve, reject) => {
+    signals.push(signal)
+    signal.addEventListener('abort', () => reject(signal.reason))
+  })
+  const pending = closing.hydrate(doc, undefined, urls)
+  closing.dispose()
+  await assert.rejects(pending, { name: 'AbortError' })
+  assert.equal(signals.length, 4)
+  assert.ok(signals.every(s => s.aborted))
+})
