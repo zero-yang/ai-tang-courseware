@@ -580,3 +580,119 @@ test('已保存课件拒绝非法签名和无效媒体，不发送到未知域�
   await assert.rejects(session.hydrate(doc, undefined, { 1: signed(1) }))
   assert.deepEqual(calls, [signed(1)])
 })
+
+const grantForImport = url => {
+  const ids = new URL(url).searchParams.getAll('ids')
+  return Response.json({ asset_urls: Object.fromEntries(ids.map(id => [id, signed(id)])) })
+}
+
+test('导入一路 403 后立即重试，三路尚未结束时整个会话最多四路下载', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  const stalled = []
+  let active = 0
+  let peak = 0
+  globalThis.fetch = async url => {
+    if (url.startsWith(base)) return grantForImport(url)
+    peak = Math.max(peak, ++active)
+    try {
+      if (url === signed(1)) return new Response(null, { status: 403 })
+      // 模拟即使触发 abort，底层请求也要等到下一轮才会结束。
+      if ([signed(2), signed(3), signed(4)].includes(url)) await new Promise(resolve => stalled.push(resolve))
+      else await new Promise(resolve => setImmediate(resolve))
+      return image('素材')
+    }
+    finally {
+      active--
+    }
+  }
+  await assert.rejects(session.hydrateImport({ slides: ['asset:1', 'asset:2', 'asset:3', 'asset:4'] }), { status: 403 })
+  assert.equal(stalled.length, 3)
+  const doc = { slides: ['asset:5', 'asset:6', 'asset:7', 'asset:8'] }
+  const retry = session.hydrateImport(doc)
+  await new Promise(resolve => setImmediate(resolve))
+  for (const finish of stalled) finish()
+  assert.deepEqual(await session.persist(await retry), doc)
+  assert.equal(peak, 4)
+})
+
+test('导入失败释放本次新增的地址，保留原文档和并发复用的素材', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  const original = globalThis.fetch
+  const created = new Set()
+  const create = URL.createObjectURL
+  t.mock.method(URL, 'createObjectURL', blob => {
+    const url = create(blob)
+    created.add(url)
+    return url
+  })
+  const downloads = []
+  let fail, finishShared
+  globalThis.fetch = url => {
+    if (url.startsWith(base)) return Promise.resolve(grantForImport(url))
+    downloads.push(url)
+    if (url === signed(4)) {
+      return new Promise(resolve => {
+        fail = () => resolve(new Response(null, { status: 403 }))
+      })
+    }
+    if (url === signed(3)) {
+      return new Promise(resolve => {
+        finishShared = () => resolve(image('共享'))
+      })
+    }
+    return Promise.resolve(image('素材'))
+  }
+  const saved = await session.hydrate({ slides: ['asset:1'] }, undefined, { 1: signed(1) })
+  const failed = session.hydrateImport({ slides: ['asset:1', 'asset:2', 'asset:3', 'asset:4'] })
+  await new Promise(resolve => setImmediate(resolve))
+  const shared = session.hydrateImport({ slides: ['asset:3'] })
+  await new Promise(resolve => setImmediate(resolve))
+  fail()
+  await assert.rejects(failed, { status: 403 })
+  finishShared()
+  const reused = await shared
+  assert.equal(downloads.filter(url => url === signed(3)).length, 1)
+  for (const url of [saved.slides[0], reused.slides[0]]) {
+    assert.equal(created.delete(url), true)
+    assert.equal((await original(url)).ok, true)
+  }
+  for (const unused of created) await assert.rejects(original(unused))
+  await session.hydrateImport({ slides: ['asset:2'] })
+  assert.equal(downloads.filter(url => url === signed(2)).length, 2)
+})
+
+test('导入应用失败撤销临时地址', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  const original = globalThis.fetch
+  globalThis.fetch = url => Promise.resolve(url.startsWith(base) ? grantForImport(url) : image('素材'))
+  let unused
+  await assert.rejects(session.hydrateImport({ slides: ['asset:1'] }, loaded => {
+    unused = loaded.slides[0]
+    return Promise.reject(new Error('快照写入失败'))
+  }), /快照写入失败/)
+  assert.match(unused, /^blob:/)
+  await assert.rejects(original(unused))
+})
+
+test('关闭会话同时取消下载中和排队的素材，不再发起直连或降级', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  const calls = []
+  globalThis.fetch = (url, { signal }) => {
+    calls.push(url)
+    return new Promise((resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason)))
+  }
+  const read = ids => session.hydrate({ slides: ids.map(id => 'asset:' + id) }, undefined,
+    Object.fromEntries(ids.map(id => [id, signed(id)])))
+  const active = read([1, 2, 3, 4])
+  const queued = read([5, 6])
+  session.dispose()
+  await Promise.all([active, queued].map(pending => assert.rejects(pending, { name: 'AbortError' })))
+  assert.deepEqual(calls, [1, 2, 3, 4].map(signed))
+})

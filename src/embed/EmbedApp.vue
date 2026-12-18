@@ -342,7 +342,7 @@ async function importDocument(event: Event) {
 
     error.value = ''
     importTip.value = '正在导入课件素材…'
-    const document = await media.hydrateImport(imported).catch(cause => {
+    await media.hydrateImport(imported, applyImportedDocument).catch(cause => {
       if (cause instanceof CoursewareApiError && cause.status === 403) {
         throw new Error('没有权限在当前单课读取课件素材')
       }
@@ -351,28 +351,6 @@ async function importDocument(event: Event) {
       }
       throw cause
     })
-    if (stopped) return
-
-    const slides = document.slides.map(slide => ({ ...slide, elements: resolveLineConnections(slide.elements) }))
-    await snapshotStore.resetSnapshotDatabase(slides, 0).catch(() => {
-      throw new Error('无法重置课件撤销记录，请重试')
-    })
-    if (stopped) return
-
-    slidesStore.$patch(state => {
-      state.slides = slides
-      state.theme = document.theme
-      state.viewportSize = document.width
-      state.viewportRatio = document.height / document.width
-      state.slideIndex = 0
-    })
-    mainStore.$patch({
-      activeElementIdList: [], handleElementId: '', activeGroupElementId: '', hiddenElementIdList: [],
-      selectedSlidesIndex: [], selectedTableCells: [], clipingImageElementId: '',
-      creatingElement: null, creatingCustomShape: false, textFormatPainter: null, shapeFormatPainter: null,
-    })
-    editorDocumentKey.value++
-    importNotice.value = '课件 JSON 已导入'
   }
   catch (cause) {
     if (stopped) return
@@ -382,6 +360,31 @@ async function importDocument(event: Event) {
   finally {
     importTip.value = ''
   }
+}
+
+async function applyImportedDocument(document: CoursewareDocument) {
+  if (stopped) return
+
+  const slides = document.slides.map(slide => ({ ...slide, elements: resolveLineConnections(slide.elements) }))
+  await snapshotStore.resetSnapshotDatabase(slides, 0).catch(() => {
+    throw new Error('无法重置课件撤销记录，请重试')
+  })
+  if (stopped) return
+
+  slidesStore.$patch(state => {
+    state.slides = slides
+    state.theme = document.theme
+    state.viewportSize = document.width
+    state.viewportRatio = document.height / document.width
+    state.slideIndex = 0
+  })
+  mainStore.$patch({
+    activeElementIdList: [], handleElementId: '', activeGroupElementId: '', hiddenElementIdList: [],
+    selectedSlidesIndex: [], selectedTableCells: [], clipingImageElementId: '',
+    creatingElement: null, creatingCustomShape: false, textFormatPainter: null, shapeFormatPainter: null,
+  })
+  editorDocumentKey.value++
+  importNotice.value = '课件 JSON 已导入'
 }
 
 function previewAnimations() {

@@ -78,10 +78,26 @@ function collectAssets(value: unknown, refs: Set<string>) {
   }
 }
 
+interface LoadedAsset {
+  url: Promise<string>
+  controller: AbortController
+  users: number
+  retained: boolean
+}
+
+interface LoadOptions {
+  previewAssets?: Record<string, Blob>
+  assetUrls?: Record<string, string>
+  importing?: boolean
+  apply?: (document: CoursewareDocument) => Promise<void>
+}
+
 export class MediaSession {
   private stableReferences = new Map<string, string>()
   private uploads = new Map<string, Promise<string>>()
-  private loaded = new Map<string, Promise<string>>()
+  private loaded = new Map<string, LoadedAsset>()
+  private activeDownloads = 0
+  private waiting = new Set<() => void>()
   private urls = new Set<string>()
   private lifetime = new AbortController()
   private files: CoursewareFiles
@@ -139,38 +155,92 @@ export class MediaSession {
       return await upload
     }) as CoursewareDocument
   }
-  private async loadAsset(ref: string, previewAssets?: Record<string, Blob>, signedUrl?: string) {
+  // 名额跟随实际下载，取消后等请求真正结束再让下一份素材开始。
+  private async download(id: string, signal: AbortSignal, signedUrl?: string) {
+    if (this.activeDownloads < downloadConcurrency) this.activeDownloads++
+    else {
+      await new Promise<void>((resolve, reject) => {
+        const cancel = () => {
+          this.waiting.delete(start)
+          reject(signal.reason)
+        }
+        const start = () => {
+          this.waiting.delete(start)
+          signal.removeEventListener('abort', cancel)
+          resolve()
+        }
+        this.waiting.add(start)
+        signal.addEventListener('abort', cancel, { once: true })
+      })
+    }
+    try {
+      signal.throwIfAborted()
+      return await this.files.download(id, signal, signedUrl)
+    }
+    finally {
+      const next = this.waiting.values().next().value
+      if (next) next()
+      else this.activeDownloads--
+    }
+  }
+  private async loadAsset(ref: string, signal: AbortSignal, options: LoadOptions) {
     const id = ref.slice(6)
-    const blob = previewAssets ? previewAssets[id] : await this.files.download(id, signedUrl)
+    const blob = options.previewAssets ? options.previewAssets[id] : await this.download(id, signal, options.assetUrls?.[id])
+    signal.throwIfAborted()
     if (!(blob instanceof Blob)) throw new Error('课件素材缺失，请重新加载')
-    this.lifetime.signal.throwIfAborted()
     const url = URL.createObjectURL(blob)
     this.urls.add(url)
     this.stableReferences.set(url, ref)
     return url
   }
-  async hydrate(document: CoursewareDocument, previewAssets?: Record<string, Blob>, assetUrls?: Record<string, string>): Promise<CoursewareDocument> {
-    const refs = new Set<string>()
-    collectAssets(document, refs)
-    await this.loadBatch([...refs], previewAssets, assetUrls)
-    this.lifetime.signal.throwIfAborted()
-    return await this.map(document, value => this.loaded.get(value) ?? value) as CoursewareDocument
+  hydrate(document: CoursewareDocument, previewAssets?: Record<string, Blob>, assetUrls?: Record<string, string>) {
+    return this.loadDocument(document, { previewAssets, assetUrls })
   }
-  async hydrateImport(document: CoursewareDocument): Promise<CoursewareDocument> {
+  hydrateImport(document: CoursewareDocument, apply?: LoadOptions['apply']) {
+    return this.loadDocument(document, { importing: true, apply })
+  }
+  private async loadDocument(document: CoursewareDocument, options: LoadOptions) {
     const refs = new Set<string>()
     collectAssets(document, refs)
-    const pending = [...refs]
-    let legacy = false
-    while (pending.length) {
-      const batch = pending.splice(0, importBatchSize)
-      const urls: Record<string, string> | undefined = legacy ? undefined : await this.files.importUrls(batch.map(ref => ref.slice(6)))
-      legacy = !urls
-      await this.loadBatch(batch, undefined, urls)
+    const used = new Map<string, LoadedAsset>()
+    let committed = false
+    try {
+      const pending = [...refs]
+      let sign = options.importing
+      while (pending.length) {
+        const batch = pending.splice(0, options.importing ? importBatchSize : pending.length)
+        if (sign) {
+          options.assetUrls = await this.files.importUrls(batch.map(ref => ref.slice(6)))
+          sign = !!options.assetUrls
+        }
+        await this.loadBatch(batch, used, options)
+      }
+      this.lifetime.signal.throwIfAborted()
+      const result = await this.map(document, value => used.get(value)?.url ?? value) as CoursewareDocument
+      this.lifetime.signal.throwIfAborted()
+      if (options.apply) {
+        await options.apply(result)
+        this.lifetime.signal.throwIfAborted()
+      }
+      committed = true
+      return result
     }
-    this.lifetime.signal.throwIfAborted()
-    return await this.map(document, value => this.loaded.get(value) ?? value) as CoursewareDocument
+    finally {
+      // 已提交的文档保留到会话结束。多个导入共用的素材由最后一个使用者决定是否释放。
+      for (const [ref, asset] of used) {
+        if (committed) asset.retained = true
+        asset.users--
+        if (asset.retained || asset.users) continue
+        if (this.loaded.get(ref) === asset) this.loaded.delete(ref)
+        asset.controller.abort()
+        asset.url.then(url => {
+          this.stableReferences.delete(url)
+          if (this.urls.delete(url)) URL.revokeObjectURL(url)
+        }, () => {})
+      }
+    }
   }
-  private async loadBatch(refs: string[], previewAssets?: Record<string, Blob>, assetUrls?: Record<string, string>) {
+  private async loadBatch(refs: string[], used: Map<string, LoadedAsset>, options: LoadOptions) {
     const queue = refs.values()
     let failed = false
     const worker = async () => {
@@ -179,17 +249,20 @@ export class MediaSession {
         const next = queue.next()
         if (next.done) return
         const ref = next.value
-        let pending = this.loaded.get(ref)
-        if (!pending) {
-          pending = this.loadAsset(ref, previewAssets, assetUrls?.[ref.slice(6)])
-          this.loaded.set(ref, pending)
+        let asset = this.loaded.get(ref)
+        if (!asset) {
+          const controller = new AbortController()
+          const url = this.loadAsset(ref, controller.signal, options)
+          asset = { controller, url, users: 0, retained: false }
+          this.loaded.set(ref, asset)
         }
+        asset.users++
+        used.set(ref, asset)
         try {
-          await pending
+          await asset.url
         }
         catch (error) {
           failed = true
-          if (this.loaded.get(ref) === pending) this.loaded.delete(ref)
           throw error
         }
       }
@@ -198,6 +271,7 @@ export class MediaSession {
   }
   dispose() {
     this.lifetime.abort()
+    for (const asset of this.loaded.values()) asset.controller.abort()
     for (const url of this.urls) URL.revokeObjectURL(url)
     this.urls.clear()
     this.stableReferences.clear()

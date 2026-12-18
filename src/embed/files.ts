@@ -49,18 +49,18 @@ function legacyRoute(error: unknown) {
 export class CoursewareFiles {
   constructor(private request: Request, private lifetime: AbortSignal) {}
 
-  private async withTimeout<T>(request: (signal: AbortSignal) => Promise<T>) {
-    this.lifetime.throwIfAborted()
+  private async withTimeout<T>(request: (signal: AbortSignal) => Promise<T>, lifetime = this.lifetime) {
+    lifetime.throwIfAborted()
     const controller = new AbortController()
     const abort = () => controller.abort()
-    this.lifetime.addEventListener('abort', abort)
+    lifetime.addEventListener('abort', abort)
     const timer = setTimeout(abort, 120000)
     try {
       return await request(controller.signal)
     }
     finally {
       clearTimeout(timer)
-      this.lifetime.removeEventListener('abort', abort)
+      lifetime.removeEventListener('abort', abort)
     }
   }
 
@@ -128,7 +128,7 @@ export class CoursewareFiles {
     }
   }
 
-  async download(id: string, signedUrl?: string): Promise<Blob> {
+  async download(id: string, lifetime: AbortSignal, signedUrl?: string): Promise<Blob> {
     if (signedUrl !== undefined) {
       if (!validDownload(signedUrl)) throw new Error('课件素材下载授权无效')
       const blob = await this.withTimeout(async signal => {
@@ -140,13 +140,13 @@ export class CoursewareFiles {
           throw new CoursewareApiError('课件素材下载失败', response.status)
         }
         return response.blob().catch(() => undefined)
-      })
+      }, lifetime)
       if (blob) {
         checkMedia(blob)
         return blob
       }
     }
     // 旧版文档无签名，或直连网络中断、服务端故障，仅尝试一次原鉴权读取。
-    return this.withTimeout(async signal => (await this.request('/assets/' + id, { signal })).blob())
+    return this.withTimeout(async signal => (await this.request('/assets/' + id, { signal })).blob(), lifetime)
   }
 }
