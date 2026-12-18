@@ -728,3 +728,115 @@ test('导入含 charset 的 SVG 后以基础 MIME 申请和直传，保留原始
   assert.deepEqual(await session.persist(doc), { slides: ['asset:99'] })
   assert.deepEqual(calls, [base + '/uploads', grant.url, complete])
 })
+
+test('PPTX 缺少类型的 WebP 按文件头识别，原字节直传，重复保存复用引用', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  const original = globalThis.fetch
+  const raw = 'UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA'
+  const src = 'data:;base64,' + raw
+  const bytes = Buffer.from(raw, 'base64')
+  const headers = { ...grant.headers, 'Content-Type': 'image/webp' }
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    if (url.startsWith('data:')) return original(url)
+    calls.push(url)
+    if (url === base + '/uploads') {
+      assert.deepEqual(JSON.parse(init.body), { mime_type: 'image/webp', byte_size: bytes.length })
+      return Response.json({ ...grant, headers })
+    }
+    if (url === grant.url) {
+      assert.deepEqual(init.headers, headers)
+      assert.deepEqual(Buffer.from(await init.body.arrayBuffer()), bytes)
+      return new Response()
+    }
+    return Response.json({ id: '42', reference: 'asset:42' })
+  }
+  const draft = { slides: [{ background: { src } }, { elements: [{ src }] }] }
+  const saved = await session.persist(draft)
+  assert.deepEqual(saved.slides, [{ background: { src: 'asset:42' } }, { elements: [{ src: 'asset:42' }] }])
+  assert.deepEqual(await session.persist(draft), saved)
+  assert.deepEqual(calls, [base + '/uploads', grant.url, complete])
+  assert.equal(draft.slides[0].background.src, src)
+})
+
+test('无法识别的内嵌图片在申请上传前提示页码，不能将其他 RIFF 文件当作 WebP', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  let requests = 0
+  globalThis.fetch = () => {
+    requests++
+    return Promise.resolve(new Response(null, { status: 403 }))
+  }
+  for (const src of ['data:;base64,AAAA', 'data:;base64,UklGRiIAAABXQVZFVlA4IBYAAAAwAQCd', 'data:;base64,%%%%']) {
+    await assert.rejects(session.persist({ slides: [{ src: data }, { elements: [{ src }] }] }), /第 2 页.*媒体/)
+  }
+  assert.equal(requests, 0)
+})
+
+test('保存素材按四路并发、按来源去重，异步完成不改变顺序，进度只统计新增项', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  const original = globalThis.fetch
+  const sources = Array.from({ length: 19 }, (_, i) => 'data:image/png;base64,' + Buffer.from([i + 1]).toString('base64'))
+  const progress = []
+  let active = 0, peak = 0, count = 0
+  globalThis.fetch = async (url, init) => {
+    if (url.startsWith('data:')) return original(url)
+    if (url.endsWith('/uploads')) return new Response(null, { status: 405 })
+    assert.equal(url, base)
+    peak = Math.max(peak, ++active)
+    count++
+    const id = new Uint8Array(await init.body.arrayBuffer())[0]
+    await new Promise(resolve => setImmediate(resolve))
+    active--
+    return Response.json({ reference: 'asset:' + id })
+  }
+  const doc = { slides: [...sources, sources[0], 'asset:50'] }
+  const saved = await session.persist(doc, (done, total) => progress.push([done, total]))
+  assert.equal(peak, 4)
+  assert.equal(count, 19)
+  assert.deepEqual(progress, Array.from({ length: 20 }, (_, i) => [i, 19]))
+  assert.deepEqual(saved.slides, [...sources.map((_, i) => 'asset:' + (i + 1)), 'asset:1', 'asset:50'])
+  assert.deepEqual(await session.persist(doc), saved)
+  assert.equal(count, 19)
+})
+
+test('部分上传失败后停止出队，手动重试复用已确认和仍在途的上传', async t => {
+  const MediaSession = await setupMedia(t)
+  const session = new MediaSession('1')
+  t.after(() => session.dispose())
+  const original = globalThis.fetch
+  const sources = Array.from({ length: 9 }, (_, i) => 'data:image/png;base64,' + Buffer.from([i + 1]).toString('base64'))
+  const doc = { slides: sources }
+  const calls = []
+  const blocked = Promise.withResolvers()
+  const started = Promise.withResolvers()
+  const progress = []
+  globalThis.fetch = async (url, init) => {
+    if (url.startsWith('data:')) return original(url)
+    if (url.endsWith('/uploads')) return new Response(null, { status: 405 })
+    const id = new Uint8Array(await init.body.arrayBuffer())[0]
+    calls.push(id)
+    if (calls.length === 4) started.resolve()
+    if (id === 1 && calls.filter(value => value === 1).length === 1) {
+      await started.promise
+      return new Response(null, { status: 503 })
+    }
+    if (id <= 4) await blocked.promise
+    return Response.json({ reference: 'asset:' + id })
+  }
+  await assert.rejects(session.persist(doc, done => progress.push(done)), { status: 503 })
+  assert.equal(calls.length, 4)
+  const pending = session.persist(doc)
+  blocked.resolve()
+  const result = await pending
+  assert.equal(calls.length, 10)
+  assert.deepEqual(progress, [0])
+  assert.deepEqual(result.slides, sources.map((_, i) => 'asset:' + (i + 1)))
+  assert.deepEqual(await session.persist(doc), result)
+  assert.equal(calls.length, 10)
+})

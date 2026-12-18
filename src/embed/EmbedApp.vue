@@ -156,6 +156,7 @@ const clock = ref(Date.now())
 type SaveKind = 'current' | 'version'
 const saveKind = ref<SaveKind>()
 const savingVersion = ref(0)
+const uploadProgress = ref('')
 const versionNoteDialog = ref<HTMLDialogElement>()
 const versionNote = ref('')
 const historical = computed(() => !!version.value && version.value !== currentVersion.value)
@@ -182,7 +183,7 @@ const editableSnapshot = computed(() => getEditableSnapshot(serialize()))
 const draftEditableSnapshot = computed(() => pendingAnimation.value ? getEditableSnapshot(pendingAnimation.value) : editableSnapshot.value)
 const dirty = computed(() => initialized.value && !readOnly && draftEditableSnapshot.value !== savedEditableSnapshot.value)
 const statusLabel = computed(() => {
-  if (saveKind.value) return '保存中…'
+  if (saveKind.value) return uploadProgress.value || '保存中…'
   if (editableSnapshot.value !== savedEditableSnapshot.value || !savedAt.value) return '未保存修改'
   return `已保存·${dayjs(savedAt.value).locale('zh-cn').from(dayjs(clock.value))}`
 })
@@ -494,6 +495,7 @@ async function save(kind: SaveKind): Promise<boolean> {
   pendingSave = persistSnapshot(captured, nextVersion, changeNote, confirmedAnimation).finally(() => {
     pendingSave = undefined
     savingVersion.value = 0
+    uploadProgress.value = ''
     saveKind.value = undefined
   })
   return pendingSave
@@ -504,7 +506,9 @@ async function persistSnapshot(captured: string, nextVersion: number, changeNote
     const draft: CoursewareDocument = JSON.parse(captured)
     if (draft.slides.length > 200) throw new Error('课件最多支持 200 页')
     if (!media) throw new Error('课件尚未初始化，请重新打开编辑器')
-    const document = await media.persist(draft)
+    const document = await media.persist(draft, (done, total) => {
+      uploadProgress.value = done < total ? `上传素材 ${done}/${total}` : ''
+    })
     const body = JSON.stringify(nextVersion
       ? { document, revision, source_version_no: version.value, next_version_no: nextVersion, change_note: changeNote }
       : { document, revision })

@@ -12,6 +12,7 @@ import useSlideHandler from '@/hooks/useSlideHandler'
 import useHistorySnapshot from './useHistorySnapshot'
 import message from '@/utils/message'
 import { getSvgPathRange, toPoints } from '@/utils/svgPathParser'
+import { pptxImageSource } from '@/utils/pptxImage'
 import { loadGoogleFonts } from '@/utils/font'
 import type {
   Slide,
@@ -702,7 +703,7 @@ export default () => {
           background = {
             type: 'image',
             image: {
-              src: value.base64,
+              src: pptxImageSource(value.base64),
               size: 'cover',
             },
           }
@@ -810,7 +811,7 @@ export default () => {
               const element: PPTImageElement = {
                 type: 'image',
                 id: nanoid(10),
-                src: el.base64,
+                src: pptxImageSource(el.base64),
                 width: el.width,
                 height: el.height,
                 left: el.left,
@@ -879,7 +880,7 @@ export default () => {
               slide.elements.push({
                 type: 'image',
                 id: nanoid(10),
-                src: el.picBase64,
+                src: pptxImageSource(el.picBase64),
                 width: el.width,
                 height: el.height,
                 left: el.left,
@@ -937,7 +938,7 @@ export default () => {
                   rotate: el.fill.value.rot,
                 } : undefined
 
-                const pattern: string | undefined = el.fill?.type === 'image' ? el.fill.value.base64 : undefined
+                const pattern: string | undefined = el.fill?.type === 'image' ? pptxImageSource(el.fill.value.base64) : undefined
 
                 const fill = (!el.strokeOnly && el.fill?.type === 'color') ? el.fill.value : ''
 

@@ -1,3 +1,4 @@
+import { pptxImageSource } from '../utils/pptxImage'
 import { send, subscribe } from './bridge'
 import { CoursewareApiError, CoursewareFiles } from './files'
 import type { Slide, SlideTheme } from '@/types/slides'
@@ -68,13 +69,13 @@ export async function api(lessonId: string, path = '', init: RequestInit = {}): 
   return response
 }
 
-const downloadConcurrency = 4
+const transferConcurrency = 4
 const importBatchSize = 50
 
-function collectAssets(value: unknown, refs: Set<string>) {
-  if (typeof value === 'string' && /^asset:[1-9][0-9]*$/.test(value)) refs.add(value)
+function visitStrings(value: unknown, visit: (source: string) => void) {
+  if (typeof value === 'string') visit(value)
   else if (value && typeof value === 'object') {
-    for (const child of Object.values(value)) collectAssets(child, refs)
+    for (const child of Object.values(value)) visitStrings(child, visit)
   }
 }
 
@@ -96,7 +97,7 @@ export class MediaSession {
   private stableReferences = new Map<string, string>()
   private uploads = new Map<string, Promise<string>>()
   private loaded = new Map<string, LoadedAsset>()
-  private activeDownloads = 0
+  private activeTransfers = 0
   private waiting = new Set<() => void>()
   private urls = new Set<string>()
   private lifetime = new AbortController()
@@ -131,33 +132,59 @@ export class MediaSession {
     }
     return recoverable.size === missing.size
   }
-  async persist(document: CoursewareDocument): Promise<CoursewareDocument> {
+  async persist(document: CoursewareDocument, progress?: (done: number, total: number) => void): Promise<CoursewareDocument> {
     this.lifetime.signal.throwIfAborted()
-    return await this.map(document, async value => {
-      if (this.stableReferences.has(value)) return this.stableReferences.get(value)!
-      if (!value.startsWith('blob:') && !value.startsWith('data:')) return value
-      let upload = this.uploads.get(value)
-      if (!upload) {
-        upload = (async () => {
-          if (value.startsWith('blob:')) this.urls.add(value)
-          const blob = await fetch(value, { signal: this.lifetime.signal }).then(response => response.blob()).catch(() => {
-            this.lifetime.signal.throwIfAborted()
-            throw new Error('本地素材已失效，请重新选择素材后保存')
-          })
-          const reference = await this.files.upload(blob)
-          this.lifetime.signal.throwIfAborted()
-          this.stableReferences.set(value, reference)
-          return reference
-        })()
-        this.uploads.set(value, upload)
-        upload.catch(() => this.uploads.delete(value))
+    // 先检查整份快照，避免传完前面几十页才发现未标注类型的素材。
+    const sources = new Map<string, string>()
+    const collect = (value: unknown, page?: number) => visitStrings(value, source => {
+      if ((!source.startsWith('blob:') && !source.startsWith('data:'))
+        || this.stableReferences.has(source) || sources.has(source)) return
+      const normalized = pptxImageSource(source)
+      if (normalized.startsWith('data:') && !/^data:(image|audio|video)\//i.test(normalized)) {
+        throw new Error((page ? `第 ${page} 页` : '课件主题') + '包含无法识别的媒体，请替换该素材后保存')
       }
-      return await upload
-    }) as CoursewareDocument
+      sources.set(source, normalized)
+    })
+    const { slides, ...metadata } = document
+    collect(metadata)
+    slides.forEach((slide, index) => collect(slide, index + 1))
+
+    let done = 0
+    if (sources.size) progress?.(0, sources.size)
+    await this.runBatch([...sources.keys()], async source => {
+      await this.upload(source, sources.get(source)!)
+    }, () => progress?.(++done, sources.size))
+    this.lifetime.signal.throwIfAborted()
+    return await this.map(document, source => this.stableReferences.get(source) ?? source) as CoursewareDocument
   }
-  // 名额跟随实际下载，取消后等请求真正结束再让下一份素材开始。
-  private async download(id: string, signal: AbortSignal, signedUrl?: string) {
-    if (this.activeDownloads < downloadConcurrency) this.activeDownloads++
+  private async upload(source: string, url: string) {
+    const signal = this.lifetime.signal
+    if (this.stableReferences.has(source)) return
+    const existing = this.uploads.get(source)
+    if (existing) return existing
+    const upload = this.withSlot(signal, async () => {
+      if (source.startsWith('blob:')) this.urls.add(source)
+      const blob = await fetch(url, { signal }).then(response => response.blob()).catch(() => {
+        signal.throwIfAborted()
+        throw new Error('本地素材已失效，请重新选择素材后保存')
+      })
+      const reference = await this.files.upload(blob)
+      signal.throwIfAborted()
+      this.stableReferences.set(source, reference)
+      return reference
+    })
+    this.uploads.set(source, upload)
+    try {
+      return await upload
+    }
+    finally {
+      this.uploads.delete(source)
+    }
+  }
+  // 同一会话内的保存和加载共享名额，取消后等请求真正结束再移交。
+  private async withSlot<T>(signal: AbortSignal, transfer: () => Promise<T>) {
+    signal.throwIfAborted()
+    if (this.activeTransfers < transferConcurrency) this.activeTransfers++
     else {
       await new Promise<void>((resolve, reject) => {
         const cancel = () => {
@@ -175,17 +202,17 @@ export class MediaSession {
     }
     try {
       signal.throwIfAborted()
-      return await this.files.download(id, signal, signedUrl)
+      return await transfer()
     }
     finally {
       const next = this.waiting.values().next().value
       if (next) next()
-      else this.activeDownloads--
+      else this.activeTransfers--
     }
   }
   private async loadAsset(ref: string, signal: AbortSignal, options: LoadOptions) {
     const id = ref.slice(6)
-    const blob = options.previewAssets ? options.previewAssets[id] : await this.download(id, signal, options.assetUrls?.[id])
+    const blob = options.previewAssets ? options.previewAssets[id] : await this.withSlot(signal, () => this.files.download(id, signal, options.assetUrls?.[id]))
     signal.throwIfAborted()
     if (!(blob instanceof Blob)) throw new Error('课件素材缺失，请重新加载')
     const url = URL.createObjectURL(blob)
@@ -201,7 +228,9 @@ export class MediaSession {
   }
   private async loadDocument(document: CoursewareDocument, options: LoadOptions) {
     const refs = new Set<string>()
-    collectAssets(document, refs)
+    visitStrings(document, value => {
+      if (/^asset:[1-9][0-9]*$/.test(value)) refs.add(value)
+    })
     const used = new Map<string, LoadedAsset>()
     let committed = false
     try {
@@ -241,6 +270,20 @@ export class MediaSession {
     }
   }
   private async loadBatch(refs: string[], used: Map<string, LoadedAsset>, options: LoadOptions) {
+    await this.runBatch(refs, async ref => {
+      let asset = this.loaded.get(ref)
+      if (!asset) {
+        const controller = new AbortController()
+        const url = this.loadAsset(ref, controller.signal, options)
+        asset = { controller, url, users: 0, retained: false }
+        this.loaded.set(ref, asset)
+      }
+      asset.users++
+      used.set(ref, asset)
+      await asset.url
+    })
+  }
+  private async runBatch(refs: string[], transfer: (ref: string) => Promise<void>, onComplete?: () => void) {
     const queue = refs.values()
     let failed = false
     const worker = async () => {
@@ -248,18 +291,9 @@ export class MediaSession {
         this.lifetime.signal.throwIfAborted()
         const next = queue.next()
         if (next.done) return
-        const ref = next.value
-        let asset = this.loaded.get(ref)
-        if (!asset) {
-          const controller = new AbortController()
-          const url = this.loadAsset(ref, controller.signal, options)
-          asset = { controller, url, users: 0, retained: false }
-          this.loaded.set(ref, asset)
-        }
-        asset.users++
-        used.set(ref, asset)
         try {
-          await asset.url
+          await transfer(next.value)
+          if (!failed) onComplete?.()
         }
         catch (error) {
           failed = true
@@ -267,7 +301,7 @@ export class MediaSession {
         }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(downloadConcurrency, refs.length) }, worker))
+    await Promise.all(Array.from({ length: Math.min(transferConcurrency, refs.length) }, worker))
   }
   dispose() {
     this.lifetime.abort()
